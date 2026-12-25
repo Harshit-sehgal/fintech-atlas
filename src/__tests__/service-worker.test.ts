@@ -24,7 +24,7 @@ const urlOf = (entry: Entry) => (typeof entry === "string" ? entry : entry.url);
 class FakeCache {
   entries = new Map<string, Response>();
   put = vi.fn(async (entry: Entry, response: Response) => {
-    this.entries.set(urlOf(entry), new Response(await response.text(), { status: response.status }));
+    this.entries.set(urlOf(entry), new Response(await response.text(), response));
   });
   match = vi.fn(async (entry: Entry) => this.entries.get(urlOf(entry))?.clone());
 }
@@ -67,12 +67,12 @@ function startWorker() {
       cache.entries.set(SCRIPT, new Response("js"));
       cache.entries.set(STYLE, new Response("css"));
     },
-    navigate(url = PAGE) {
+    navigate(url = PAGE, init: { mode?: string; headers?: Record<string, string> } = {}) {
       const extended: Promise<unknown>[] = [];
       let answer: Promise<Response> | undefined;
       let settled = false;
       listeners.get("fetch")!({
-        request: { url, method: "GET", mode: "navigate" },
+        request: { url, method: "GET", mode: init.mode ?? "navigate", headers: new Headers(init.headers) },
         respondWith: (value: Promise<Response>) => (answer = Promise.resolve(value)),
         waitUntil: (value: Promise<unknown>) => extended.push(value),
       });
@@ -253,5 +253,81 @@ describe("service worker page loads", () => {
     expect(slow.isSettled()).toBe(false);
     network.resolve(new Response(pageHtml("late")));
     expect(await (await slow.answer).text()).toContain("late");
+  });
+
+  it("marks a saved page with its date, so that the page can tell the reader", async () => {
+    const worker = startWorker();
+    worker.savePage();
+    const date = "Tue, 01 Dec 2026 10:00:00 GMT";
+    worker.cache.entries.set(PAGE, new Response(pageHtml("saved"), { headers: { Date: date } }));
+
+    worker.fetchMock.mockImplementation(stalled);
+    const slow = worker.navigate();
+    await vi.advanceTimersByTimeAsync(PATIENCE_MS);
+    expect((await slow.answer).headers.get("Server-Timing")).toBe(`saved-copy;desc="${date}"`);
+
+    worker.fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    const offline = await worker.navigate().answer;
+    expect(offline.headers.get("Server-Timing")).toBe(`saved-copy;desc="${date}"`);
+
+    worker.fetchMock.mockResolvedValueOnce(new Response(pageHtml("fresh")));
+    expect((await worker.navigate().answer).headers.has("Server-Timing")).toBe(false);
+  });
+});
+
+describe("service worker links followed inside the app", () => {
+  const DATA = `${PAGE}index.txt?_rsc=abc`;
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("gives up on stalled page data when the page is saved, then shows that page at once", async () => {
+    const worker = startWorker();
+    worker.savePage();
+    worker.fetchMock.mockImplementation(stalled);
+    const link = worker.navigate(DATA, { mode: "cors" });
+
+    await vi.advanceTimersByTimeAsync(PATIENCE_MS - 1);
+    expect(link.isSettled()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await link.answer).type).toBe("error");
+
+    // Next.js answers that failure with a full load of the same page.
+    const load = worker.navigate();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await (await load.answer).text()).toContain("saved");
+
+    // Only that one load skips the wait.
+    const next = worker.navigate();
+    await vi.advanceTimersByTimeAsync(PATIENCE_MS - 1);
+    expect(next.isSettled()).toBe(false);
+  });
+
+  it("does not skip the wait for a full load that comes much later", async () => {
+    const worker = startWorker();
+    worker.savePage();
+    worker.fetchMock.mockImplementation(stalled);
+    worker.navigate(DATA, { mode: "cors" });
+    await vi.advanceTimersByTimeAsync(PATIENCE_MS * 2);
+
+    const load = worker.navigate();
+    await vi.advanceTimersByTimeAsync(PATIENCE_MS - 1);
+    expect(load.isSettled()).toBe(false);
+  });
+
+  it.each([
+    ["the page is not saved", false, undefined],
+    ["the request is only a prefetch", true, { "next-router-prefetch": "1" }],
+  ])("keeps waiting when %s", async (_case, saved, headers) => {
+    const worker = startWorker();
+    if (saved) worker.savePage();
+    const network = deferred<Response>();
+    worker.fetchMock.mockReturnValue(network.promise);
+    const link = worker.navigate(DATA, { mode: "cors", headers });
+
+    await vi.advanceTimersByTimeAsync(PATIENCE_MS * 5);
+    expect(link.isSettled()).toBe(false);
+    network.resolve(new Response("data"));
+    expect(await (await link.answer).text()).toBe("data");
   });
 });

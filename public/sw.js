@@ -10,6 +10,9 @@ const TOOLS_URL = new URL("tools/", SCOPE).toString();
 // just for its round trips, so anything shorter would show old pages to people
 // whose connection is working.
 const NAVIGATION_PATIENCE_MS = 2000;
+// Pages whose in-app data request stalled a moment ago. The full page load that
+// follows shows the saved copy at once instead of waiting a second time.
+const stalledPages = new Set();
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -51,9 +54,24 @@ self.addEventListener("fetch", (event) => {
         .catch(() => undefined),
     );
     const answer = network.catch(
-      async () => (cacheable ? await caches.match(event.request) : null) || caches.match(OFFLINE_URL),
+      async () =>
+        (cacheable ? markSaved(await caches.match(event.request)) : null) || caches.match(OFFLINE_URL),
     );
     event.respondWith(cacheable ? answerOrSavedPage(event.request, answer) : answer);
+    return;
+  }
+
+  // A link followed inside the app loads page data, not a page. If that stalls
+  // and the page is saved here, fail the request: Next.js then falls back to a
+  // full page load, which the branch above can answer from the saved copy.
+  // Prefetches are left alone: nobody is waiting for those.
+  if (
+    requestUrl.searchParams.has("_rsc") &&
+    requestUrl.pathname.endsWith("/index.txt") &&
+    !event.request.headers.has("next-router-prefetch")
+  ) {
+    const page = new URL(requestUrl.pathname.slice(0, -"index.txt".length), requestUrl.origin).toString();
+    event.respondWith(answerOrGiveUp(page, fetch(event.request)));
     return;
   }
 
@@ -86,9 +104,39 @@ function answerOrSavedPage(request, answer) {
         (saved) => saved && resolve(saved),
         () => undefined, // Unreadable cache: keep waiting for the network.
       );
+    }, stalledPages.delete(request.url) ? 0 : NAVIGATION_PATIENCE_MS);
+    answer.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
+
+/** The page data, or a failure if the server stays silent and the page is saved. */
+function answerOrGiveUp(page, answer) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      completeSavedPage({ url: page }).then(
+        (saved) => {
+          if (!saved) return;
+          stalledPages.add(page);
+          setTimeout(() => stalledPages.delete(page), NAVIGATION_PATIENCE_MS);
+          resolve(Response.error());
+        },
+        () => undefined, // Unreadable cache: keep waiting for the network.
+      );
     }, NAVIGATION_PATIENCE_MS);
     answer.then(resolve, reject).finally(() => clearTimeout(timer));
   });
+}
+
+/**
+ * Lets the page tell the reader it is a saved copy, and from when. A page can
+ * read Server-Timing about its own load, and no other response header.
+ * Read by src/components/ui/saved-copy-notice.tsx.
+ */
+function markSaved(saved) {
+  if (!saved) return undefined;
+  const headers = new Headers(saved.headers);
+  headers.append("Server-Timing", `saved-copy;desc="${headers.get("Date") || ""}"`);
+  return new Response(saved.body, { status: saved.status, statusText: saved.statusText, headers });
 }
 
 /**
@@ -98,7 +146,7 @@ function answerOrSavedPage(request, answer) {
  */
 async function completeSavedPage(request) {
   const cache = await caches.open(CACHE_NAME);
-  const saved = await cache.match(request);
+  const saved = await cache.match(request.url);
   if (!saved) return undefined;
   const html = await saved.clone().text();
   const tags = html.match(/<(?:script|link)\b[^>]*\/_next\/static\/[^>]*>/g) || [];
@@ -108,5 +156,5 @@ async function completeSavedPage(request) {
     .filter((match) => match && /\.(?:js|css)(?:\?|$)/.test(match[1]))
     .map((match) => new URL(match[1], request.url).toString());
   const found = await Promise.all(files.map((file) => cache.match(file)));
-  return found.every(Boolean) ? saved : undefined;
+  return found.every(Boolean) ? markSaved(saved) : undefined;
 }
