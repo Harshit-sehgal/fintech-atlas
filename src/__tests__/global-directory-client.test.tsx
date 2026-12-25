@@ -76,6 +76,21 @@ describe("GlobalDirectoryClient search", () => {
     );
   }, 30_000);
 
+  it("shows every match at once on request, and starts small again for the next query", async () => {
+    await mount("?q=payments");
+    const expected = matching("payments");
+    fireEvent.click(screen.getByRole("button", { name: `Show all ${expected.length} matches` }));
+    await waitFor(() => expect(links()).toHaveLength(expected.length));
+    expect(screen.queryByRole("button", { name: /See all|Show all/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/best 60 shown/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show best 60" }));
+    expect(links()).toHaveLength(60);
+    fireEvent.click(screen.getByRole("button", { name: /Show all/ }));
+    type("p");
+    expect(links()).toHaveLength(60);
+  });
+
   it("records a query typed before the address bar was read", async () => {
     window.history.replaceState(null, "", "/global-directory/");
     render(<GlobalDirectoryClient />);

@@ -24,6 +24,8 @@ const PREVIEW = 6;
 const SEARCH_PREVIEW = 60;
 /** Rows added per step when a long group is opened. */
 const ROW_CHUNK = 60;
+/** Matches added per step once the reader asks for all of them. */
+const SHOW_ALL_STEP = 240;
 
 type Axis = "region" | "industry";
 type Row = readonly [slug: string, name: string, categoryIndex: number, clusterIndex: number];
@@ -180,9 +182,22 @@ const DirectoryResults = memo(function DirectoryResults({
     [axis, regionView, industryView],
   );
   const total = visibleRows.length;
+
+  // "Show all" raises the limit in steps, so thousands of rows never land in one frame.
+  const [showAll, setShowAll] = useState({ q: "", limit: SEARCH_PREVIEW });
+  const limit = showAll.q === q ? showAll.limit : SEARCH_PREVIEW;
+  useEffect(() => {
+    if (limit <= SEARCH_PREVIEW || limit >= total) return;
+    const id = window.setTimeout(
+      () => startTransition(() => setShowAll({ q, limit: limit + SHOW_ALL_STEP })),
+      0,
+    );
+    return () => window.clearTimeout(id);
+  }, [q, limit, total]);
+
   const best = useMemo(
-    () => (scores ? pickBest(visibleRows, scores, SEARCH_PREVIEW) : null),
-    [scores, visibleRows],
+    () => (scores ? pickBest(visibleRows, scores, limit) : null),
+    [scores, visibleRows, limit],
   );
 
   const isOpen = (key: string, openForSearch: boolean) =>
@@ -206,10 +221,23 @@ const DirectoryResults = memo(function DirectoryResults({
             <>
               <Highlight color="green">{total.toLocaleString()}</Highlight> of {globalDirectorySummaries.length.toLocaleString()} companies
               {q && <> matching &ldquo;{q}&rdquo;</>}
-              {best && total > best.size && <> · best {best.size} shown, &ldquo;See all&rdquo; lists the rest</>}
+              {best && total > SEARCH_PREVIEW && limit === SEARCH_PREVIEW && <> · best {best.size} shown</>}
             </>
           )}
         </span>
+        {/* One button that changes its label, so keyboard focus is not lost on a click. */}
+        {total > SEARCH_PREVIEW && q && (
+          <button
+            onClick={() =>
+              setShowAll({ q, limit: limit === SEARCH_PREVIEW ? limit + SHOW_ALL_STEP : SEARCH_PREVIEW })
+            }
+            className="rounded text-xs font-semibold text-[var(--accent)] hover:underline focus-visible:outline-none focus-visible:ring-[var(--ring)]"
+          >
+            {limit === SEARCH_PREVIEW
+              ? `Show all ${total.toLocaleString()} matches`
+              : `Show best ${SEARCH_PREVIEW}`}
+          </button>
+        )}
         {total > 0 && (
           <button
             onClick={() => exportCsv(visibleRows)}
