@@ -380,12 +380,7 @@ export function CompanyPageClient({
       </div>
 
       {/* Header — brand-accented Profile Hero */}
-      <motion.div
-        initial={{ opacity: 0, y: 16 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
-        className="relative flex flex-col md:flex-row items-start gap-6 pt-2"
-      >
+      <div className="relative flex flex-col md:flex-row items-start gap-6 pt-2">
         <div className="relative group">
           <div className="relative flex items-center justify-center p-2">
             <CompanyLogo slug={c.slug} name={c.name} size={80} />
@@ -439,7 +434,7 @@ export function CompanyPageClient({
             </p>
           )}
         </div>
-      </motion.div>
+      </div>
 
       {/* One-liner — no tinted block: plain ink with the key phrase marked */}
       <Reveal delay={0.05}>

@@ -221,7 +221,9 @@ export default function MatchmakerQuizPageClient() {
           </div>
         </div>
 
-        <AnimatePresence mode="wait">
+        {/* initial={false}: the first question is in the static HTML, so it must not be
+            server-rendered at opacity 0. Later changes still animate. */}
+        <AnimatePresence mode="wait" initial={false}>
           {QUESTIONS.map((q) => {
             const stepNumber = ["userType", "priority", "globalNeed", "scale"].indexOf(q.id) + 1;
             if (step === stepNumber) {
