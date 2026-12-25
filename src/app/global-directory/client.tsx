@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, startTransition, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   globalDirectoryClusterNames,
@@ -12,14 +12,18 @@ import { Highlight, MarkerRule } from "@/components/ui/highlight";
 import { HighlightedText } from "@/components/ui/highlighted-text";
 import { Disclosure } from "@/components/ui/disclosure";
 import { groupByCategory, groupDirectory } from "@/lib/directory-groups";
+import { createDirectorySearch, pickBest } from "@/lib/directory-search";
 import { flagEmoji } from "@/lib/flags";
-import { fuzzyMatchAny } from "@/lib/fuzzy";
 import { downloadCsv } from "@/lib/share";
 import { SITE_URL } from "@/lib/site-config";
 import { writeUrlFilters } from "@/lib/url-filters";
 
-/** Companies shown in a group before "See all" is offered. */
+/** A browsed group longer than this says how many companies it holds. */
 const PREVIEW = 6;
+/** Best matches shown at once for a search; every group offers the rest. */
+const SEARCH_PREVIEW = 60;
+/** Rows added per step when a long group is opened. */
+const ROW_CHUNK = 60;
 
 type Axis = "region" | "industry";
 type Row = readonly [slug: string, name: string, categoryIndex: number, clusterIndex: number];
@@ -49,16 +53,8 @@ export function readGlobalFiltersFromParams(params: URLSearchParams): {
   };
 }
 
-/** Fuzzy match across a company's name, category and region-and-country. */
-function matchesRow(row: Row, q: string): boolean {
-  return fuzzyMatchAny(
-    [row[1], globalDirectoryCategoryNames[row[2]] ?? "", globalDirectoryClusterNames[row[3]] ?? ""],
-    q,
-  );
-}
-
 /** A dense, Wikipedia-ish company row: link + right-aligned meta. */
-function CompanyRow({ row, query }: { row: Row; query: string }) {
+const CompanyRow = memo(function CompanyRow({ row, query }: { row: Row; query: string }) {
   const [slug, name, categoryIndex] = row;
   return (
     <li>
@@ -75,77 +71,105 @@ function CompanyRow({ row, query }: { row: Row; query: string }) {
       </Link>
     </li>
   );
+});
+
+const ROW_GRID = "grid gap-x-8 gap-y-0.5 sm:grid-cols-2 lg:grid-cols-3";
+
+function CompanyRows({ rows, query }: { rows: readonly Row[]; query: string }) {
+  return rows.map((row) => <CompanyRow key={row[0]} row={row} query={query} />);
+}
+const RowChunk = memo(CompanyRows);
+
+/**
+ * Every row of an opened group. The first chunk paints at once and the rest
+ * follow in short steps, so a group of any size opens without a freeze and
+ * still ends up complete (browser find and screen readers see every row).
+ */
+function AllCompanyRows({ rows, query, className = "" }: { rows: readonly Row[]; query: string; className?: string }) {
+  const chunks = useMemo(() => {
+    const out: Row[][] = [];
+    for (let i = 0; i < rows.length; i += ROW_CHUNK) out.push(rows.slice(i, i + ROW_CHUNK));
+    return out;
+  }, [rows]);
+  const [ready, setReady] = useState(1);
+  useEffect(() => {
+    if (ready >= chunks.length) return;
+    // A timer, not a bare transition, so the browser paints between steps.
+    const id = window.setTimeout(() => startTransition(() => setReady((n) => n + 1)), 0);
+    return () => window.clearTimeout(id);
+  }, [ready, chunks.length]);
+  return (
+    <ul className={`${ROW_GRID} ${className}`} aria-busy={ready < chunks.length || undefined}>
+      {chunks.slice(0, ready).map((chunk) => <RowChunk key={chunk[0][0]} rows={chunk} query={query} />)}
+    </ul>
+  );
 }
 
-export function GlobalDirectoryClient() {
-  const [query, setQuery] = useState("");
-  const [axis, setAxis] = useState<Axis>("region");
-  const [region, setRegion] = useState("");
-  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
-  const [openClusters, setOpenClusters] = useState<Record<string, boolean>>({});
+const regions = groupDirectory(globalDirectoryClusterNames, globalDirectorySummaries, (r) => r[3]);
+const industries = groupByCategory(globalDirectorySummaries, (r) => globalDirectoryCategoryNames[r[2]] ?? "");
 
-  const hydratedRef = useRef(false);
-  useEffect(() => {
-    const id = window.setTimeout(() => {
-      const filters = readGlobalFiltersFromParams(new URLSearchParams(window.location.search));
-      if (filters) {
-        setQuery(filters.query);
-        setRegion(filters.region);
-        setAxis(filters.axis);
-      }
-      hydratedRef.current = true;
-    }, 0);
-    return () => window.clearTimeout(id);
-  }, []);
-
-  useEffect(() => {
-    if (!hydratedRef.current) return;
-    writeUrlFilters({
-      q: query,
-      by: axis === "industry" ? "industry" : null,
-      region: axis === "region" && region ? region : null,
-    });
-  }, [query, axis, region]);
-
-  const regions = useMemo(
-    () => groupDirectory(globalDirectoryClusterNames, globalDirectorySummaries, (r) => r[3]),
-    [],
+let searchIndex: ReturnType<typeof createDirectorySearch<Row>> | undefined;
+function searchDirectory(q: string): Map<Row, number> {
+  searchIndex ??= createDirectorySearch<Row>(
+    globalDirectorySummaries,
+    globalDirectoryCategoryNames,
+    globalDirectoryClusterNames,
+    { name: (r) => r[1], category: (r) => r[2], cluster: (r) => r[3] },
   );
-  const industries = useMemo(
-    () => groupByCategory(globalDirectorySummaries, (r) => globalDirectoryCategoryNames[r[2]] ?? ""),
-    [],
-  );
+  return searchIndex(q);
+}
 
-  const q = query.trim();
+/**
+ * The count line and the grouped list.
+ *
+ * A broad search matches most of the directory, so it renders the best
+ * {@link SEARCH_PREVIEW} matches inside their groups; every other group keeps
+ * its heading, its match count and a control that lists the rest.
+ */
+const DirectoryResults = memo(function DirectoryResults({
+  q,
+  axis,
+  region,
+  onClear,
+}: {
+  q: string;
+  axis: Axis;
+  region: string;
+  onClear: () => void;
+}) {
+  const [browseOpen, setBrowseOpen] = useState<Record<string, boolean>>({});
+  // What the reader opened or closed during this search; a new query starts over.
+  const [searchOpen, setSearchOpen] = useState<{ q: string; open: Record<string, boolean> }>({ q: "", open: {} });
+  const searchChoices = searchOpen.q === q ? searchOpen.open : {};
+
+  const scores = useMemo(() => (q ? searchDirectory(q) : null), [q]);
 
   const regionView = useMemo(
     () =>
       regions
-        .filter((r) => !region || r.name === region)
+        .filter((r) => axis === "region" && (!region || r.name === region))
         .map((r) => {
           const blocks = r.clusters
             .map((c) => ({
               key: String(c.index),
               label: c.label,
-              items: q ? c.items.filter((row) => matchesRow(row, q)) : c.items,
+              items: scores ? c.items.filter((row) => scores.has(row)) : c.items,
             }))
             .filter((b) => b.items.length > 0);
-          return {
-            name: r.name,
-            count: q ? blocks.reduce((n, b) => n + b.items.length, 0) : r.total,
-            blocks,
-          };
+          return { name: r.name, count: blocks.reduce((n, b) => n + b.items.length, 0), blocks };
         })
         .filter((r) => r.count > 0),
-    [regions, region, q],
+    [axis, region, scores],
   );
 
   const industryView = useMemo(
     () =>
-      industries
-        .map((g) => ({ name: g.name, items: q ? g.items.filter((row) => matchesRow(row, q)) : g.items }))
-        .filter((g) => g.items.length > 0),
-    [industries, q],
+      axis === "industry"
+        ? industries
+            .map((g) => ({ name: g.name, items: scores ? g.items.filter((row) => scores.has(row)) : g.items }))
+            .filter((g) => g.items.length > 0)
+        : [],
+    [axis, scores],
   );
 
   const visibleRows = useMemo<Row[]>(
@@ -155,17 +179,215 @@ export function GlobalDirectoryClient() {
         : industryView.flatMap((g) => g.items),
     [axis, regionView, industryView],
   );
+  const total = visibleRows.length;
+  const best = useMemo(
+    () => (scores ? pickBest(visibleRows, scores, SEARCH_PREVIEW) : null),
+    [scores, visibleRows],
+  );
 
-  const total = q
-    ? axis === "region"
-      ? regionView.reduce((n, r) => n + r.count, 0)
-      : industryView.reduce((n, g) => n + g.items.length, 0)
-    : axis === "region"
-      ? regions.filter((r) => !region || r.name === region).reduce((n, r) => n + r.total, 0)
-      : globalDirectorySummaries.length;
+  const isOpen = (key: string, openForSearch: boolean) =>
+    q ? (searchChoices[key] ?? openForSearch) : !!browseOpen[key];
+  const setOpen = (key: string, open: boolean) =>
+    q
+      ? setSearchOpen({ q, open: { ...searchChoices, [key]: open } })
+      : setBrowseOpen((prev) => ({ ...prev, [key]: open }));
 
-  const toggle = (set: typeof setOpenGroups, key: string) =>
-    set((prev) => ({ ...prev, [key]: !prev[key] }));
+  return (
+    <>
+      {/* Meta */}
+      <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-[var(--muted-text)]" aria-live="polite">
+        <span>
+          {total === globalDirectorySummaries.length ? (
+            <>
+              <Highlight color="green">{globalDirectorySummaries.length.toLocaleString()} companies</Highlight>{" "}
+              · {axis === "region" ? `${regions.length} regions` : `${industries.length} industries`}
+            </>
+          ) : (
+            <>
+              <Highlight color="green">{total.toLocaleString()}</Highlight> of {globalDirectorySummaries.length.toLocaleString()} companies
+              {q && <> matching &ldquo;{q}&rdquo;</>}
+              {best && total > best.size && <> · best {best.size} shown, &ldquo;See all&rdquo; lists the rest</>}
+            </>
+          )}
+        </span>
+        {total > 0 && (
+          <button
+            onClick={() => exportCsv(visibleRows)}
+            className="rounded text-xs font-semibold text-[var(--accent)] hover:underline focus-visible:outline-none focus-visible:ring-[var(--ring)]"
+          >
+            Export CSV
+          </button>
+        )}
+      </div>
+
+      {/* Region axis: region → country */}
+      {axis === "region" && (
+        <div className="mt-5">
+          {regionView.map((group) => {
+            const key = `r:${group.name}`;
+            const hasBest = !!best && group.blocks.some((b) => b.items.some((row) => best.has(row)));
+            const open = isOpen(key, hasBest);
+            // A group opened by hand gets a preview of its own best matches.
+            const shownInGroup =
+              open && scores && !hasBest
+                ? pickBest(group.blocks.flatMap((b) => b.items), scores, SEARCH_PREVIEW)
+                : best;
+            return (
+              <section key={group.name} className="border-b border-[var(--border-color)]">
+                <Disclosure
+                  open={open}
+                  onToggle={() => setOpen(key, !open)}
+                  summaryClassName="flex w-full items-baseline gap-3 py-3.5 text-left transition-colors hover:bg-[var(--subtle-bg)]/40 focus-visible:outline-none focus-visible:ring-[var(--ring)] rounded-sm"
+                  summary={(expanded) => (
+                    <>
+                      <span aria-hidden="true" className={`inline-block text-[var(--muted-text)] transition-transform ${expanded ? "rotate-90" : ""}`}>▸</span>
+                      <span className="text-base font-semibold tracking-tight text-[var(--foreground)]">
+                        <HighlightedText text={group.name} query={q} color="green" />
+                      </span>
+                      <span className="ml-auto shrink-0 text-xs text-[var(--muted-text)]">
+                        <Highlight color="yellow">{group.count.toLocaleString()}</Highlight> {group.blocks.length} {group.blocks.length === 1 ? "country" : "countries"}
+                      </span>
+                    </>
+                  )}
+                >
+                  <div className="pb-5 pl-6">
+                    <MarkerRule className="mb-4" />
+                    {group.blocks.map((block) => {
+                      const clusterKey = `c:${block.key}`;
+                      const shown = shownInGroup ? block.items.filter((row) => shownInGroup.has(row)) : [];
+                      const complete = shown.length === block.items.length;
+                      const clusterOpen = isOpen(clusterKey, complete);
+                      const collapsible = q ? !complete : block.items.length > PREVIEW;
+                      return (
+                        <Disclosure
+                          key={block.key}
+                          open={clusterOpen}
+                          onToggle={() => { if (!q || collapsible) setOpen(clusterKey, !clusterOpen); }}
+                          className="mt-5 first:mt-0"
+                          summaryClassName={`flex w-full items-baseline gap-3 rounded-sm text-left ${collapsible ? "cursor-pointer hover:opacity-90" : "cursor-default"} focus-visible:outline-none focus-visible:ring-[var(--ring)]`}
+                            summary={(expanded) => (
+                              <>
+                                {flagEmoji(block.label) && (
+                                  <span aria-hidden="true" className="shrink-0 text-base leading-none">
+                                    {flagEmoji(block.label)}
+                                  </span>
+                                )}
+                                <h3 className="text-sm font-semibold text-[var(--foreground)]"><HighlightedText text={block.label} query={q} /></h3>
+                                <span className="text-xs text-[var(--muted-text)]">{block.items.length}</span>
+                                {collapsible && <span className="ml-auto text-xs font-semibold text-[var(--accent)]">{expanded ? "Show less" : `See all ${block.items.length} →`}</span>}
+                              </>
+                            )}
+                          preview={shown.length > 0 && (
+                            <ul className={`${ROW_GRID} mt-3`}><CompanyRows rows={shown} query={q} /></ul>
+                          )}
+                        >
+                          <AllCompanyRows key={q} rows={block.items} query={q} className="mt-3" />
+                        </Disclosure>
+                      );
+                    })}
+                  </div>
+                </Disclosure>
+              </section>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Industry axis: industry → companies */}
+      {axis === "industry" && (
+        <div className="mt-5">
+          {industryView.map((group) => {
+            const key = `i:${group.name}`;
+            const shown = best ? group.items.filter((row) => best.has(row)) : [];
+            const complete = shown.length === group.items.length;
+            const open = isOpen(key, complete);
+            const collapsible = q ? !complete : group.items.length > PREVIEW;
+            return (
+              <section key={group.name} className="border-b border-[var(--border-color)]">
+                <Disclosure
+                  open={open}
+                  onToggle={() => { if (!q || collapsible) setOpen(key, !open); }}
+                  summaryClassName={`flex w-full items-baseline gap-3 py-3.5 text-left rounded-sm ${collapsible ? "cursor-pointer hover:bg-[var(--subtle-bg)]/40" : "cursor-default"} focus-visible:outline-none focus-visible:ring-[var(--ring)]`}
+                  summary={(expanded) => (
+                    <>
+                      <span aria-hidden="true" className={`inline-block text-[var(--muted-text)] transition-transform ${expanded ? "rotate-90" : ""}`}>▸</span>
+                      <span className="text-base font-semibold tracking-tight text-[var(--foreground)]"><HighlightedText text={group.name} query={q} color="green" /></span>
+                      <span className="ml-auto shrink-0 text-xs text-[var(--muted-text)]">
+                        <Highlight color="yellow">{group.items.length.toLocaleString()}</Highlight>
+                      </span>
+                      {collapsible && <span className="shrink-0 text-xs font-semibold text-[var(--accent)]">{expanded ? "Show less" : "See all →"}</span>}
+                    </>
+                  )}
+                  preview={shown.length > 0 && (
+                    <div className="pb-5 pl-6">
+                      <ul className={ROW_GRID}><CompanyRows rows={shown} query={q} /></ul>
+                    </div>
+                  )}
+                >
+                  <div className="pb-5 pl-6">
+                    <AllCompanyRows key={q} rows={group.items} query={q} />
+                  </div>
+                </Disclosure>
+              </section>
+            );
+          })}
+        </div>
+      )}
+
+      {total === 0 && (
+        <div className="mt-6">
+          <EmptyState
+            title="No companies matched your search."
+            description="Try a different name, category, or country."
+            action={
+              <button
+                onClick={onClear}
+                className="rounded-sm border border-[var(--border-color)] px-4 py-2 text-xs font-semibold text-[var(--foreground)] transition-colors hover:border-[var(--border-strong)]"
+              >
+                Clear all filters
+              </button>
+            }
+          />
+        </div>
+      )}
+    </>
+  );
+});
+
+export function GlobalDirectoryClient() {
+  const [query, setQuery] = useState("");
+  const [axis, setAxis] = useState<Axis>("region");
+  const [region, setRegion] = useState("");
+  // The input repaints on its own; results follow and yield to the next keystroke.
+  const deferredQuery = useDeferredValue(query);
+
+  // State, not a ref: a query typed before the URL is read must still be written to it.
+  const [restored, setRestored] = useState(false);
+  const firstWriteRef = useRef(true);
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      const filters = readGlobalFiltersFromParams(new URLSearchParams(window.location.search));
+      if (filters) {
+        setQuery(filters.query);
+        setRegion(filters.region);
+        setAxis(filters.axis);
+      }
+      setRestored(true);
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, []);
+
+  useEffect(() => {
+    if (!restored) return;
+    const untouched = firstWriteRef.current && !query && !region && axis === "region";
+    firstWriteRef.current = false;
+    if (untouched) return;
+    writeUrlFilters({
+      q: query,
+      by: axis === "industry" ? "industry" : null,
+      region: axis === "region" && region ? region : null,
+    });
+  }, [restored, query, axis, region]);
 
   return (
     <div data-placement="global-directory" className="mt-8">
@@ -222,147 +444,12 @@ export function GlobalDirectoryClient() {
         )}
       </div>
 
-      {/* Meta */}
-      <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-[var(--muted-text)]" aria-live="polite">
-        <span>
-          {total === globalDirectorySummaries.length ? (
-            <>
-              <Highlight color="green">{globalDirectorySummaries.length.toLocaleString()} companies</Highlight>{" "}
-              · {axis === "region" ? `${regions.length} regions` : `${industries.length} industries`}
-            </>
-          ) : (
-            <>
-              <Highlight color="green">{total.toLocaleString()}</Highlight> of {globalDirectorySummaries.length.toLocaleString()} companies
-              {q && <> matching &ldquo;{q}&rdquo;</>}
-            </>
-          )}
-        </span>
-        {total > 0 && (
-          <button
-            onClick={() => exportCsv(visibleRows)}
-            className="rounded text-xs font-semibold text-[var(--accent)] hover:underline focus-visible:outline-none focus-visible:ring-[var(--ring)]"
-          >
-            Export CSV
-          </button>
-        )}
-      </div>
-
-      {/* Region axis: region → country */}
-      {axis === "region" && (
-        <div className="mt-5">
-          {regionView.map((group) => {
-            const open = !!q || !!openGroups[`r:${group.name}`];
-            return (
-              <section key={group.name} className="border-b border-[var(--border-color)]">
-                <Disclosure
-                  open={open}
-                  onToggle={() => toggle(setOpenGroups, `r:${group.name}`)}
-                  summaryClassName="flex w-full items-baseline gap-3 py-3.5 text-left transition-colors hover:bg-[var(--subtle-bg)]/40 focus-visible:outline-none focus-visible:ring-[var(--ring)] rounded-sm"
-                  summary={(expanded) => (
-                    <>
-                      <span aria-hidden="true" className={`inline-block text-[var(--muted-text)] transition-transform ${expanded ? "rotate-90" : ""}`}>▸</span>
-                      <span className="text-base font-semibold tracking-tight text-[var(--foreground)]">
-                        <HighlightedText text={group.name} query={q} color="green" />
-                      </span>
-                      <span className="ml-auto shrink-0 text-xs text-[var(--muted-text)]">
-                        <Highlight color="yellow">{group.count.toLocaleString()}</Highlight> {group.blocks.length} {group.blocks.length === 1 ? "country" : "countries"}
-                      </span>
-                    </>
-                  )}
-                >
-                  <div className="pb-5 pl-6">
-                    <MarkerRule className="mb-4" />
-                    {group.blocks.map((block) => {
-                      const clusterOpen = !!q || !!openClusters[`c:${block.key}`];
-                      const shown = clusterOpen ? block.items : block.items.slice(0, PREVIEW);
-                      const collapsible = !q && block.items.length > PREVIEW;
-                      return (
-                        <Disclosure
-                          key={block.key}
-                          open={clusterOpen}
-                          onToggle={() => toggle(setOpenClusters, `c:${block.key}`)}
-                          className="mt-5 first:mt-0"
-                          summaryClassName={`flex w-full items-baseline gap-3 rounded-sm text-left ${collapsible ? "cursor-pointer hover:opacity-90" : "cursor-default"} focus-visible:outline-none focus-visible:ring-[var(--ring)]`}
-                            summary={(expanded) => (
-                              <>
-                                {flagEmoji(block.label) && (
-                                  <span aria-hidden="true" className="shrink-0 text-base leading-none">
-                                    {flagEmoji(block.label)}
-                                  </span>
-                                )}
-                                <h3 className="text-sm font-semibold text-[var(--foreground)]"><HighlightedText text={block.label} query={q} /></h3>
-                                <span className="text-xs text-[var(--muted-text)]">{block.items.length}</span>
-                                {collapsible && <span className="ml-auto text-xs font-semibold text-[var(--accent)]">{expanded ? "Show less" : `See all ${block.items.length} →`}</span>}
-                              </>
-                            )}
-                        >
-                          <ul className="mt-3 grid gap-x-8 gap-y-0.5 sm:grid-cols-2 lg:grid-cols-3">
-                            {shown.map((row) => <CompanyRow key={row[0]} row={row} query={q} />)}
-                          </ul>
-                        </Disclosure>
-                      );
-                    })}
-                  </div>
-                </Disclosure>
-              </section>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Industry axis: industry → companies */}
-      {axis === "industry" && (
-        <div className="mt-5">
-          {industryView.map((group) => {
-            const key = `i:${group.name}`;
-            const open = !!q || !!openGroups[key];
-            const shown = open ? group.items : group.items.slice(0, PREVIEW);
-            const collapsible = !q && group.items.length > PREVIEW;
-            return (
-              <section key={group.name} className="border-b border-[var(--border-color)]">
-                <Disclosure
-                  open={open}
-                  onToggle={collapsible ? () => toggle(setOpenGroups, key) : () => {}}
-                  summaryClassName={`flex w-full items-baseline gap-3 py-3.5 text-left rounded-sm ${collapsible ? "cursor-pointer hover:bg-[var(--subtle-bg)]/40" : "cursor-default"} focus-visible:outline-none focus-visible:ring-[var(--ring)]`}
-                  summary={(expanded) => (
-                    <>
-                      <span aria-hidden="true" className={`inline-block text-[var(--muted-text)] transition-transform ${expanded ? "rotate-90" : ""}`}>▸</span>
-                      <span className="text-base font-semibold tracking-tight text-[var(--foreground)]"><HighlightedText text={group.name} query={q} color="green" /></span>
-                      <span className="ml-auto shrink-0 text-xs text-[var(--muted-text)]">
-                        <Highlight color="yellow">{group.items.length.toLocaleString()}</Highlight>
-                      </span>
-                      {collapsible && <span className="shrink-0 text-xs font-semibold text-[var(--accent)]">{expanded ? "Show less" : "See all →"}</span>}
-                    </>
-                  )}
-                >
-                  <div className="pb-5 pl-6">
-                    <ul className="grid gap-x-8 gap-y-0.5 sm:grid-cols-2 lg:grid-cols-3">
-                      {shown.map((row) => <CompanyRow key={row[0]} row={row} query={q} />)}
-                    </ul>
-                  </div>
-                </Disclosure>
-              </section>
-            );
-          })}
-        </div>
-      )}
-
-      {total === 0 && (
-        <div className="mt-6">
-          <EmptyState
-            title="No companies matched your search."
-            description="Try a different name, category, or country."
-            action={
-              <button
-                onClick={() => { setQuery(""); setRegion(""); }}
-                className="rounded-sm border border-[var(--border-color)] px-4 py-2 text-xs font-semibold text-[var(--foreground)] transition-colors hover:border-[var(--border-strong)]"
-              >
-                Clear all filters
-              </button>
-            }
-          />
-        </div>
-      )}
+      <DirectoryResults
+        q={deferredQuery.trim()}
+        axis={axis}
+        region={region}
+        onClear={() => { setQuery(""); setRegion(""); }}
+      />
     </div>
   );
 }

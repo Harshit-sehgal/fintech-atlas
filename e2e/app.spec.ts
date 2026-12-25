@@ -480,4 +480,29 @@ test.describe("radar intelligence surfaces", () => {
     await page.getByRole("button", { name: "Remove" }).click();
     await expect(page.getByText("Your watchlist is empty.")).toBeVisible();
   });
+
+  test("directory search stays small and still reaches every match", async ({ page }) => {
+    await page.goto("/global-directory/");
+    const directory = page.locator('[data-placement="global-directory"]');
+    const rows = directory.locator("li a");
+    await page.getByRole("searchbox", { name: "Search the global fintech directory" }).fill("p");
+    await expect(directory.getByText(/best 60 shown/)).toBeVisible();
+    await expect(rows).toHaveCount(60);
+    await expect(page).toHaveURL(/\?q=p$/);
+
+    // "See all" is a real button: open it from the keyboard and count the rows.
+    const country = directory.getByRole("button", { name: /United States/ });
+    const label = (await country.textContent()) ?? "";
+    const total = Number(/See all (\d+)/.exec(label)?.[1]);
+    expect(total).toBeGreaterThan(60);
+    await country.focus();
+    await page.keyboard.press("Enter");
+    await expect(country).toHaveAttribute("aria-expanded", "true");
+    await expect(country.locator("..").locator("li a")).toHaveCount(total);
+
+    await page.reload();
+    await expect(rows).toHaveCount(60);
+    await directory.getByRole("button", { name: "Clear" }).click();
+    await expect(rows).toHaveCount(0);
+  });
 });

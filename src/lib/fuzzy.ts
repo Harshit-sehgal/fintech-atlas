@@ -9,8 +9,15 @@
  */
 
 export function fuzzyScore(text: string, query: string): number {
-  const hay = text.toLowerCase();
-  const needle = query.toLowerCase().trim();
+  return fuzzyScoreFolded(text.toLowerCase(), query.toLowerCase().trim());
+}
+
+/**
+ * {@link fuzzyScore} for callers that already hold lowercased text and a
+ * lowercased, trimmed needle, so a large list folds each string once instead
+ * of on every keystroke.
+ */
+export function fuzzyScoreFolded(hay: string, needle: string): number {
   if (!needle) return 1;
   if (!hay) return 0;
 
@@ -48,8 +55,11 @@ export function fuzzyScore(text: string, query: string): number {
   return Math.round(30 * coverage + 10 * (maxConsecutive / needle.length));
 }
 
+/** Lowest score that counts as a match. */
+export const FUZZY_MIN_SCORE = 25;
+
 /** True when query fuzzily matches any of the candidate strings. */
-export function fuzzyMatchAny(candidates: string[], query: string, minScore = 25): boolean {
+export function fuzzyMatchAny(candidates: string[], query: string, minScore = FUZZY_MIN_SCORE): boolean {
   const q = query.trim();
   if (!q) return true;
   return candidates.some((c) => fuzzyScore(c, q) >= minScore);

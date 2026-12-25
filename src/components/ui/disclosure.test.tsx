@@ -36,3 +36,19 @@ describe("Disclosure", () => {
     expect(onToggle).toHaveBeenCalledOnce();
   });
 });
+
+describe("Disclosure preview", () => {
+  it("shows the preview only while closed", () => {
+    const group = (open: boolean) => (
+      <Disclosure open={open} onToggle={() => {}} summary={() => "Region"} preview={<span>First rows</span>}>
+        <span>All rows</span>
+      </Disclosure>
+    );
+    const { rerender } = render(group(false));
+    expect(screen.getByText("First rows")).toBeInTheDocument();
+    expect(screen.getByRole("button")).toHaveAttribute("aria-expanded", "false");
+    rerender(group(true));
+    expect(screen.queryByText("First rows")).not.toBeInTheDocument();
+    expect(screen.getByText("All rows")).toBeInTheDocument();
+  });
+});
