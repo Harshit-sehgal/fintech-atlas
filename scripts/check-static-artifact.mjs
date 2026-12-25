@@ -133,6 +133,21 @@ if (fs.existsSync(path.join(outDir, ".well-known/security.txt"))) {
   }
 }
 
+// An entrance animation with a hidden start state (framer-motion
+// `initial={{ opacity: 0 }}`) is exported as inline opacity:0, so the content
+// stays invisible until the JS has loaded, and for good if it never does.
+// Collapsed disclosures (height:0) are hidden on purpose.
+const hiddenTag = /<[a-z][^>]*\sstyle="(?:[^"]*;)?opacity:0(?:;[^"]*)?"[^>]*>/g;
+const htmlFiles = fs
+  .readdirSync(outDir, { recursive: true })
+  .filter((file) => file.endsWith(".html"));
+for (const file of htmlFiles) {
+  for (const [tag] of read(file).matchAll(hiddenTag)) {
+    if (/[";]height:0(?:px)?[;"]/.test(tag)) continue;
+    fail(`${file} ships content hidden at opacity:0 until JS runs: ${tag.slice(0, 160)}`);
+  }
+}
+
 if (process.exitCode) {
   process.exit(1);
 }

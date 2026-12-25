@@ -308,7 +308,9 @@ function CompareContent() {
       </div>
 
       {/* Comparison output */}
-      <AnimatePresence mode="wait">
+      {/* initial={false}: the first comparison is in the static HTML, so it must not be
+          server-rendered at opacity 0. Later changes still animate. */}
+      <AnimatePresence mode="wait" initial={false}>
         {selectedCompanies.length > 0 ? (
           <motion.section
             key="table"

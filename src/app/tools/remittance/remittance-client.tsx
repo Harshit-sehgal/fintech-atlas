@@ -346,7 +346,9 @@ export default function RemittanceCalculatorPageClient() {
                         <div className="text-left sm:text-right font-mono">
                           <motion.div
                             key={`${p.name}-${Math.round(p.netPayout)}`}
-                            initial={{ opacity: 0, y: -4 }}
+                            // The first payouts are in the static HTML, so they must not
+                            // be server-rendered at opacity 0. Later changes animate.
+                            initial={hydrated ? { opacity: 0, y: -4 } : false}
                             animate={{ opacity: 1, y: 0 }}
                             transition={{ duration: 0.25 }}
                             className="text-lg font-bold text-[var(--foreground)]"

@@ -278,7 +278,9 @@ export default function CalculatorsClient() {
         ))}
       </div>
 
-      <AnimatePresence mode="wait">
+      {/* initial={false}: the first panel is in the static HTML, so it must not be
+          server-rendered at opacity 0. Later changes still animate. */}
+      <AnimatePresence mode="wait" initial={false}>
         <motion.div
           key={activeCalc.id}
           id={`panel-${activeCalc.id}`}
