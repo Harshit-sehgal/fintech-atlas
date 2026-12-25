@@ -40,7 +40,7 @@ export function GridBackdrop({
   className = "",
 }: GridBackdropProps) {
   const position = fullBleed
-    ? "absolute inset-0"
+    ? "pointer-events-none absolute inset-0"
     : "pointer-events-none absolute inset-x-0 -top-10 -z-10 h-72";
 
   return (

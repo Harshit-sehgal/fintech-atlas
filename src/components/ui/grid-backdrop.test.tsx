@@ -29,7 +29,8 @@ describe("GridBackdrop", () => {
 
     expect(el.className).toContain("inset-0");
     expect(el.className).toContain("opacity-45");
-    expect(el.className).not.toContain("pointer-events-none");
+    // It covers the whole page section, so without this it swallows every click.
+    expect(el.className).toContain("pointer-events-none");
   });
 
   it("honours the subtle preset and an extra className", () => {
