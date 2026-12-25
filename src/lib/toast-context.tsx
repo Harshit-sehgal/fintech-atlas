@@ -111,12 +111,13 @@ function ToastItem({
       onMouseLeave={() => setIsPaused(false)}
       onFocus={() => setIsPaused(true)}
       onBlur={() => setIsPaused(false)}
+      // The tint is mixed into the page colour: a see-through toast is unreadable over text.
       className={`pointer-events-auto flex items-center gap-3 px-1 py-3 text-sm font-medium ${
         toast.type === "error"
-          ? "border-[var(--danger)]/30 bg-[var(--danger)]/10 text-[var(--foreground)]"
+          ? "border-[var(--danger)]/30 bg-[color-mix(in_srgb,var(--danger)_10%,var(--background))] text-[var(--foreground)]"
           : toast.type === "info"
-          ? "border-[var(--accent)]/30 bg-[var(--accent)]/10 text-[var(--foreground)]"
-          : "border-[var(--success)]/30 bg-[var(--success)]/10 text-[var(--foreground)]"
+          ? "border-[var(--accent)]/30 bg-[color-mix(in_srgb,var(--accent)_10%,var(--background))] text-[var(--foreground)]"
+          : "border-[var(--success)]/30 bg-[color-mix(in_srgb,var(--success)_10%,var(--background))] text-[var(--foreground)]"
       }`}
     >
       <span className="shrink-0">

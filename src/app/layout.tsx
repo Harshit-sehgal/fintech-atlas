@@ -15,6 +15,7 @@ import { assetPath, SITE_URL, GOOGLE_SITE_VERIFICATION } from "@/lib/site-config
 import { ErrorBoundary } from "@/components/ui/error-boundary";
 import { MotionConfig } from "framer-motion";
 import { ServiceWorkerRegister } from "@/components/ui/service-worker-register";
+import { SavedCopyNotice } from "@/components/ui/saved-copy-notice";
 
 // Apply the saved/system theme before the first paint using a same-origin
 // blocking asset. This keeps the static export compatible with a strict CSP.
@@ -151,6 +152,7 @@ export default function RootLayout({
           <ThemeProvider>
            <UiModeProvider>
             <ToastProvider>
+              <SavedCopyNotice />
               <BookmarksProvider>
                 <SiteHeader />
                 <SponsorBar />

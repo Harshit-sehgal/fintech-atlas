@@ -172,6 +172,7 @@ describe("Static deployment contracts", () => {
     expect(serviceWorker).toMatch(/const CACHE_NAME = ["'][^"']+-v\d+["']/);
     expect(serviceWorker).toContain('new URL("offline.html", SCOPE)');
     expect(serviceWorker).toContain("requestUrl.search === \"\"");
+    expect(serviceWorker).toContain("const NAVIGATION_PATIENCE_MS = 2000;");
     expect(read("public/manifest.json")).toContain('"scope": "./"');
   });
 
